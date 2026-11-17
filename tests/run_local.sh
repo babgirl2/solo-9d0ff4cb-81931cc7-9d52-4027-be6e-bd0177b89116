@@ -15,12 +15,12 @@ LOG_DIR="${LOG_DIR:-/tmp/rn-logs}"
 mkdir -p "$DATA_DIR" "$LOG_DIR"
 
 start_receiver() {
-  DB_PATH="$DATA_DIR/receiver.db" nohup "$PY" -m uvicorn app.main:app \
+  DB_PATH="$DATA_DIR/receiver.db" ALLOW_RESET=1 nohup "$PY" -m uvicorn app.main:app \
     --host 127.0.0.1 --port 8001 --app-dir "$ROOT/receiver" \
     >>"$LOG_DIR/receiver.log" 2>&1 &
 }
 start_sender() {
-  DB_PATH="$DATA_DIR/sender.db" RECEIVER_URL="http://127.0.0.1:8001" \
+  DB_PATH="$DATA_DIR/sender.db" RECEIVER_URL="http://127.0.0.1:8001" ALLOW_RESET=1 \
     nohup "$PY" -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --app-dir "$ROOT/sender" \
     >>"$LOG_DIR/sender.log" 2>&1 &
 }

@@ -13,6 +13,15 @@
   S9  接收端不可用 → 待核且不虚报成功（--lifecycle）
   S10 发送端重启（接收端停机中）→ 待核持久 → 恢复后凭回执补核（--lifecycle）
   S11 发送端重启（接收端正常）→ 启动自动核对凭回执结案（--lifecycle）
+  R1  灾后恢复：待核确认 / 无回执保持未知 / 按回执补建并保留原回执号
+  R2  恢复幂等：重跑恢复数量为 0；后来入账的回执可补入且不重复
+  R3  同键异内容 → 整次拒绝（409），原记录与其他记录均不被改动
+  R4  恢复与新登记交错：较新的本地记录不丢、状态不被改动
+  R5  恢复与在途发送交错：迟到的发送超时结果不撤销已核实回执
+  R6  回执快照不完整 → 整次拒绝，不留半份恢复
+  R7  本地写入失败 → 整体回滚，不留半份恢复
+  R8  发送端数据卷损坏（清空本地库）→ 凭接收端快照全量重建
+  R9  接收端不可达 → 恢复拒绝且未改动任何记录（--lifecycle）
 
 用法：
   python3 tests/selftest.py [--lifecycle]
@@ -20,6 +29,9 @@
   SENDER_URL / RECEIVER_URL   服务地址（默认 http://127.0.0.1:8000 / :8001）
   RN_LIFECYCLE=1              等价于 --lifecycle
   RN_HOOK_STOP_RECEIVER 等    生命周期钩子命令（默认 docker compose ...）
+
+注意：自测开始时会调用 POST /api/admin/reset 清空两端（需 ALLOW_RESET=1，
+docker-compose.yml 与 tests/run_local.sh 均已默认开启）。
 """
 import json
 import os
@@ -78,6 +90,32 @@ def sender_send(nid, simulate=None):
 
 def sender_reconcile(nid):
     return req("POST", f"{SENDER}/api/notifications/{nid}/reconcile")
+
+
+def sender_recover(simulate=None):
+    url = SENDER + "/api/recover"
+    if simulate:
+        url += f"?simulate={simulate}"
+    return req("POST", url)
+
+
+def receiver_snapshot():
+    return req("GET", RECEIVER + "/api/receipts/snapshot")
+
+
+def sender_count():
+    _, d = req("GET", SENDER + "/api/notifications")
+    return len(d.get("items", []))
+
+
+def reset_all():
+    """清空两端（需 ALLOW_RESET=1），保证每次自测相互独立、可重复运行。"""
+    c1, d1 = req("POST", SENDER + "/api/admin/reset")
+    c2, d2 = req("POST", RECEIVER + "/api/admin/reset")
+    if c1 != 200 or c2 != 200:
+        print(f"重置失败（发送端 {c1} {d1}；接收端 {c2} {d2}）。")
+        print("自测需要 ALLOW_RESET=1：docker-compose.yml 与 tests/run_local.sh 均已默认开启。")
+        sys.exit(2)
 
 
 def sender_rows(rel):
@@ -295,12 +333,196 @@ def s11_auto_reconcile_after_restart():
     check("S11 接收端仍仅一条", len(receiver_rows(k)) == 1)
 
 
+# ---------------- 灾后恢复（从接收端回执快照重建本地台账） ----------------
+
+def r1_recover_basic():
+    k_unc, k_pen, k_ext = key("r1-unc"), key("r1-pen"), key("r1-ext")
+    _, n1 = sender_create(ENV, k_unc, "success")
+    sender_send(n1["id"], simulate="lose_response")  # 接收端已入账，本地待核
+    sender_create(ENV, k_pen, "success")             # 仅登记不发送：接收端无回执
+    code, ext = req("POST", RECEIVER + "/api/receipts",
+                    {"env": ENV, "release_no": k_ext, "result": "success"})  # 本地记录已丢失的那部分
+    check("R1 直连接收端入账（模拟本地已丢的记录）", code in (200, 201), f"code={code}")
+    code, snap = receiver_snapshot()
+    check("R1 接收端快照可读", code == 200 and snap.get("count") == len(snap.get("items", [])), f"{code}")
+    code, r = sender_recover()
+    check("R1 恢复成功", code == 200 and r.get("ok") is True, f"code={code} {r}")
+    check("R1 返回本次覆盖的最大回执号", r.get("max_receipt_id") == snap["max_receipt_id"],
+          f"{r.get('max_receipt_id')} vs {snap['max_receipt_id']}")
+    rows, rec = sender_rows(k_unc), receiver_rows(k_unc)
+    check("R1 待核记录经恢复确认且保留原回执号",
+          rows[0]["status"] == "ACKED" and rows[0]["receipt_id"] == rec[0]["id"], f"{rows}")
+    rows = sender_rows(k_pen)
+    check("R1 未入账的旧通知仍属未知（保持待发送）",
+          len(rows) == 1 and rows[0]["status"] == "PENDING", f"{rows}")
+    rows = sender_rows(k_ext)
+    check("R1 按回执补建本地记录并保留原回执号",
+          len(rows) == 1 and rows[0]["status"] == "ACKED" and rows[0]["receipt_id"] == ext["id"]
+          and rows[0]["result"] == "success", f"{rows}")
+    check("R1 恢复数量 = 补建 + 确认（各 1 条）",
+          r.get("inserted") == 1 and r.get("confirmed") == 1 and r.get("recovered") == 2, f"{r}")
+
+
+def r2_recover_rerun_idempotent():
+    code, r1 = sender_recover()
+    check("R2 重跑恢复：恢复数量为 0（幂等不重复）",
+          code == 200 and r1.get("recovered") == 0 and r1.get("unchanged") == r1.get("snapshot_count"),
+          f"{r1}")
+    k = key("r2-late")
+    code, late = req("POST", RECEIVER + "/api/receipts",
+                     {"env": ENV, "release_no": k, "result": "success"})
+    check("R2 接收端后来入账一条回执", code in (200, 201), f"code={code}")
+    code, r2 = sender_recover()
+    check("R2 重跑补入后来入账的回执",
+          code == 200 and r2.get("inserted") == 1 and r2.get("recovered") == 1
+          and r2.get("max_receipt_id") == late["id"], f"{r2}")
+    rows = sender_rows(k)
+    check("R2 补入记录已确认、保留原回执号且不重复",
+          len(rows) == 1 and rows[0]["status"] == "ACKED" and rows[0]["receipt_id"] == late["id"],
+          f"{rows}")
+
+
+def r3_recover_conflict_rejects_all():
+    k, k2 = key("r3-conf"), key("r3-other")
+    sender_create(ENV, k, "success")  # 本地登记内容 A（不发送）
+    code, _ = req("POST", RECEIVER + "/api/receipts",
+                  {"env": ENV, "release_no": k, "result": "failed"})  # 接收端同键内容 B
+    check("R3 接收端同键异内容入账成功", code in (200, 201), f"code={code}")
+    req("POST", RECEIVER + "/api/receipts", {"env": ENV, "release_no": k2, "result": "success"})
+    code, r = sender_recover()
+    check("R3 同键异内容 → 整次拒绝（409）", code == 409 and r.get("changed") == 0, f"code={code} {r}")
+    rows = sender_rows(k)
+    check("R3 原记录未被覆盖",
+          len(rows) == 1 and rows[0]["result"] == "success" and rows[0]["status"] == "PENDING",
+          f"{rows}")
+    check("R3 其他回执也未被补建（不留半份恢复）", len(sender_rows(k2)) == 0, f"{sender_rows(k2)}")
+
+
+def r4_interleave_new_registration():
+    stop = threading.Event()
+    errs = []
+
+    def worker():
+        while not stop.is_set():
+            c, _ = sender_recover()
+            if c != 200:
+                errs.append(c)
+
+    t = threading.Thread(target=worker)
+    t.start()
+    keys = [key(f"r4-{i}") for i in range(5)]
+    codes = []
+    for k in keys:
+        c, _ = sender_create(ENV, k, "success")  # 恢复进行中新登记（不发送）
+        codes.append(c)
+    stop.set()
+    t.join()
+    ok = all(len(sender_rows(k)) == 1 and sender_rows(k)[0]["status"] == "PENDING" for k in keys)
+    check("R4 恢复与新登记交错：登记全部成功", all(c in (200, 201) for c in codes), f"codes={codes}")
+    check("R4 交错期间较新的本地记录不丢、状态不被改动", ok and not errs,
+          f"errs={errs} {[sender_rows(k) for k in keys]}")
+
+
+def r5_interleave_inflight_send():
+    k = key("r5-slow")
+    _, n = sender_create(ENV, k, "success")
+    nid = n["id"]
+    result = {}
+
+    def worker():
+        result["resp"] = sender_send(nid, simulate="slow")  # 接收端先入账，6s 后才响应；发送端 3s 超时
+
+    t = threading.Thread(target=worker)
+    t.start()
+    time.sleep(1.5)  # 接收端已入账，发送端尚未超时（在途发送）
+    code, r = sender_recover()
+    check("R5 在途发送期间恢复成功", code == 200 and r.get("ok") is True, f"code={code} {r}")
+    rows = sender_rows(k)
+    check("R5 在途记录被恢复凭回执确认",
+          rows[0]["status"] == "ACKED" and bool(rows[0]["receipt_id"]), f"{rows}")
+    t.join(timeout=20)
+    check("R5 发送线程已结束（超时返回）", not t.is_alive())
+    rows = sender_rows(k)
+    check("R5 迟到的发送超时结果未撤销已核实回执",
+          rows[0]["status"] == "ACKED" and bool(rows[0]["receipt_id"]), f"{rows}")
+    resp = result.get("resp", (0, {}))[1]
+    check("R5 迟到结果响应亦保持已确认", resp.get("status") == "ACKED", f"{resp}")
+
+
+def r6_incomplete_snapshot_rejected():
+    k = key("r6-new")
+    req("POST", RECEIVER + "/api/receipts", {"env": ENV, "release_no": k, "result": "success"})
+    code, r = sender_recover(simulate="incomplete_snapshot")
+    check("R6 回执快照不完整 → 整次拒绝（422）", code == 422 and r.get("changed") == 0, f"code={code} {r}")
+    check("R6 未留下半份恢复（新回执未补建）", len(sender_rows(k)) == 0, f"{sender_rows(k)}")
+    code, r2 = sender_recover()
+    rows = sender_rows(k)
+    check("R6 故障解除后恢复补建成功",
+          code == 200 and len(rows) == 1 and rows[0]["status"] == "ACKED", f"code={code} {rows}")
+
+
+def r7_write_failure_rolls_back():
+    k = key("r7-new")
+    req("POST", RECEIVER + "/api/receipts", {"env": ENV, "release_no": k, "result": "success"})
+    code, r = sender_recover(simulate="write_failure")
+    check("R7 本地写入失败 → 500 且整体回滚", code == 500 and r.get("changed") == 0, f"code={code} {r}")
+    check("R7 未留下半份恢复（新回执未补建）", len(sender_rows(k)) == 0, f"{sender_rows(k)}")
+    code, r2 = sender_recover()
+    rows = sender_rows(k)
+    check("R7 再次恢复成功补建",
+          code == 200 and len(rows) == 1 and rows[0]["status"] == "ACKED", f"code={code} {rows}")
+
+
+def r8_sender_data_loss_full_recovery():
+    for i in range(3):  # 先正常送达一批
+        _, n = sender_create(ENV, key(f"r8-{i}"), "success")
+        sender_send(n["id"])
+    code, snap = receiver_snapshot()
+    check("R8 快照就绪", code == 200 and snap.get("count", 0) > 0, f"code={code}")
+    code, _ = req("POST", SENDER + "/api/admin/reset")  # 模拟发送端数据卷损坏：本地库清空
+    check("R8 发送端库已清空（模拟数据卷损坏）", code == 200 and sender_count() == 0,
+          f"code={code} count={sender_count()}")
+    code, r = sender_recover()
+    check("R8 恢复成功且数量等于接收端回执总数",
+          code == 200 and r.get("inserted") == snap["count"] and r.get("recovered") == snap["count"],
+          f"code={code} {r} vs count={snap['count']}")
+    check("R8 本次覆盖的最大回执号正确", r.get("max_receipt_id") == snap["max_receipt_id"], f"{r}")
+    bad = []
+    for it in snap["items"]:
+        rows = sender_rows(it["release_no"])
+        if not (len(rows) == 1 and rows[0]["status"] == "ACKED"
+                and rows[0]["receipt_id"] == it["id"] and rows[0]["result"] == it["result"]):
+            bad.append((it, rows))
+    check("R8 全部回执逐条重建为已确认且保留原回执号", not bad, f"{bad[:3]}")
+    code, r2 = sender_recover()
+    check("R8 重建后重跑恢复数量为 0（幂等）", code == 200 and r2.get("recovered") == 0, f"{r2}")
+
+
+def r9_recover_receiver_down():
+    before = sender_count()
+    hook("RN_HOOK_STOP_RECEIVER", "docker compose stop receiver")
+    time.sleep(1)
+    code, r = sender_recover()
+    check("R9 接收端不可达 → 恢复拒绝（502）且未改动任何记录",
+          code == 502 and r.get("changed") == 0 and sender_count() == before, f"code={code} {r}")
+    hook("RN_HOOK_START_RECEIVER", "docker compose start receiver")
+    if not wait_up(RECEIVER):
+        check("R9 接收端恢复", False)
+        return
+    code, r2 = sender_recover()
+    check("R9 接收端恢复后可正常恢复", code == 200 and r2.get("ok") is True, f"code={code} {r2}")
+
+
 def main():
     lifecycle = "--lifecycle" in sys.argv or os.environ.get("RN_LIFECYCLE") == "1"
     print(f"发送端 {SENDER}  接收端 {RECEIVER}  lifecycle={lifecycle}", flush=True)
     if not wait_up(SENDER) or not wait_up(RECEIVER):
         print("服务未就绪，请先启动两端。")
         sys.exit(2)
+    reset_all()
+    # 发送端启动核对线程在启动后约 2s 触发（见 S11）；等其跑完再开始，
+    # 避免它与慢回执等在途用例交错（凭真实回执抢先确认会让时序断言不确定）。
+    time.sleep(3.5)
 
     s1_basic()
     s2_retry_dedup()
@@ -310,10 +532,19 @@ def main():
     s6_slow_response()
     s7_concurrent_same()
     s8_concurrent_diff()
+    r1_recover_basic()
+    r2_recover_rerun_idempotent()
+    r4_interleave_new_registration()
+    r5_interleave_inflight_send()
+    r6_incomplete_snapshot_rejected()
+    r7_write_failure_rolls_back()
+    r3_recover_conflict_rejects_all()   # 留下永久冲突键，由 R8 清库后自然消解
+    r8_sender_data_loss_full_recovery()
     if lifecycle:
         nid_k9 = s9_receiver_down()
         s10_sender_restart_while_down(nid_k9)
         s11_auto_reconcile_after_restart()
+        r9_recover_receiver_down()
 
     print(f"\n通过 {len(PASSED)} 项，失败 {len(FAILED)} 项")
     if FAILED:

@@ -68,6 +68,19 @@
   </section>
 
   <section class="card">
+    <h2>灾后恢复：从接收端回执重建台账</h2>
+    <p class="muted">
+      发送端数据卷损坏后使用：读取接收端同一已提交快照并逐条核实回执内容，按「环境 + 发布号」补建或确认本地记录，
+      保留原回执号。同键异内容 → 整次拒绝，不覆盖原记录；接收端不可达 / 回执不完整 / 本地写入失败 → 整体回滚，
+      不留半份恢复。恢复幂等，重跑可补入后来入账的回执且不重复；未入账的旧通知仍属未知，不被改动。
+    </p>
+    <div class="toolbar" style="margin-bottom:0">
+      <button id="btn-recover">启动恢复</button>
+      <span id="recover-msg" class="muted"></span>
+    </div>
+  </section>
+
+  <section class="card">
     <div class="toolbar">
       <h2 style="margin:0;flex:1">通知记录</h2>
       <button class="ghost small" id="btn-refresh">刷新</button>
@@ -154,6 +167,34 @@ document.getElementById("form").onsubmit = async (e) => {
 document.getElementById("btn-refresh").onclick = load;
 document.getElementById("btn-reconcile-all").onclick = async () => {
   await api("/api/reconcile-all", { method: "POST" }); load();
+};
+document.getElementById("btn-recover").onclick = async () => {
+  const el = document.getElementById("recover-msg");
+  const btn = document.getElementById("btn-recover");
+  el.style.color = "";
+  el.textContent = "恢复中……";
+  btn.disabled = true;
+  try {
+    const { status, data } = await api("/api/recover", { method: "POST" });
+    if (status === 200 && data.ok) {
+      el.style.color = "#1c7c43";
+      el.textContent = "恢复完成：本次覆盖最大回执号 #" + data.max_receipt_id +
+        "（快照共 " + data.snapshot_count + " 条）；恢复 " + data.recovered + " 条" +
+        "（补建 " + data.inserted + "，确认 " + data.confirmed + "），已是最新 " + data.unchanged + " 条。";
+    } else {
+      el.style.color = "#c0392b";
+      let t = "恢复未执行（未改动任何记录）：" + (data.detail || ("HTTP " + status));
+      if (data.conflicts && data.conflicts.length) {
+        t += "｜冲突键：" + data.conflicts.map(c =>
+          c.env + "/" + c.release_no + "（本地:" + c.local_result + " vs 回执#" + c.receipt_id + ":" + c.receipt_result + "）"
+        ).join("，");
+      }
+      el.textContent = t;
+    }
+  } finally {
+    btn.disabled = false;
+  }
+  load();
 };
 load();
 setInterval(load, 5000);

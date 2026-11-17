@@ -27,8 +27,10 @@
   <section class="card">
     <p class="muted">
       接口：<code>POST /api/receipts</code>（body 可带 <code>"simulate":"lose_response"</code> 模拟入库后丢响应，
-      或 <code>"slow"</code> 模拟慢回执）· <code>GET /api/receipts?env=...&amp;release_no=...</code> 查询回执
+      或 <code>"slow"</code> 模拟慢回执）· <code>GET /api/receipts?env=...&amp;release_no=...</code> 查询回执 ·
+      <code>GET /api/receipts/snapshot</code> 同一已提交快照（供发送端灾后恢复）
     </p>
+    <p class="muted" id="stats"></p>
     <table>
       <thead><tr><th>ID</th><th>环境</th><th>发布号</th><th>结果</th><th>入账时间 (UTC)</th></tr></thead>
       <tbody id="rows"></tbody>
@@ -40,6 +42,11 @@ function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<":
 async function load() {
   const r = await fetch("/api/receipts");
   const data = await r.json();
+  try {
+    const s = await (await fetch("/api/receipts/snapshot")).json();
+    document.getElementById("stats").textContent =
+      "当前已提交快照：共 " + s.count + " 条回执，最大回执号 #" + s.max_receipt_id;
+  } catch (e) {}
   const tbody = document.getElementById("rows");
   tbody.innerHTML = "";
   for (const n of (data.items || [])) {

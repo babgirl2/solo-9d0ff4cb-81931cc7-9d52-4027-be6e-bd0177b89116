@@ -3,7 +3,10 @@
 接收“部署完成通知”，按 (env, release_no) 幂等入库，并提供回执查询。
 - 相同 (env, release_no) 且内容一致的重试：返回既有回执，不新增记录；
 - 相同 (env, release_no) 但内容不同：409 冲突；
-- 故障注入（仅演示）：simulate=lose_response（入库后丢响应）/ slow（入库后慢响应）。
+- GET /api/receipts/snapshot：同一已提交快照（单个读事务内取最大回执号与全部回执），
+  供发送端数据卷损坏后的灾后恢复使用；
+- 故障注入（仅演示）：simulate=lose_response（入库后丢响应）/ slow（入库后慢响应）；
+  快照接口 simulate=incomplete（返回不完整快照，验证发送端拒绝半份恢复）。
 """
 from __future__ import annotations
 
@@ -22,6 +25,8 @@ from pydantic import BaseModel
 DB_PATH = os.environ.get("DB_PATH", "/data/receiver.db")
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 VALID_SIMULATE = {"lose_response", "slow"}
+VALID_SNAPSHOT_SIMULATE = {"incomplete"}
+ALLOW_RESET = os.environ.get("ALLOW_RESET", "0") == "1"  # 演示/自测专用：允许清空台账
 
 
 def now_iso() -> str:
@@ -167,6 +172,66 @@ def list_or_get_receipts(env: str | None = None, release_no: str | None = None):
         return {"items": [row_to_dict(r) for r in rows]}
     finally:
         conn.close()
+
+
+@app.get("/api/receipts/snapshot")
+def receipts_snapshot(simulate: str | None = None):
+    """同一已提交快照：单个读事务内取最大回执号、总数与全部回执（WAL 下读到一致快照）。
+
+    供发送端数据卷损坏后的灾后恢复使用；调用方可凭 count/max_receipt_id 校验完整性。
+    simulate=incomplete（仅演示故障注入）：返回不完整快照，验证发送端整次拒绝。
+    """
+    if simulate is not None and simulate not in VALID_SNAPSHOT_SIMULATE:
+        return JSONResponse(status_code=400, content={"detail": f"simulate 仅支持：{sorted(VALID_SNAPSHOT_SIMULATE)}"})
+    conn = connect()
+    try:
+        conn.execute("BEGIN")  # 读事务：两条 SELECT 看到同一已提交快照
+        try:
+            stat = conn.execute(
+                "SELECT COALESCE(MAX(id),0) AS m, COUNT(*) AS c FROM receipts"
+            ).fetchone()
+            rows = conn.execute("SELECT * FROM receipts ORDER BY id ASC").fetchall()
+            conn.execute("COMMIT")
+        except sqlite3.Error:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        items = [row_to_dict(r) for r in rows]
+        count, max_id = stat["c"], stat["m"]
+        if simulate == "incomplete":
+            # —— 故障注入（仅演示）：快照缺条/计数虚报，调用方必须能识别并整次拒绝 ——
+            if items:
+                items = items[:-1]
+            else:
+                count += 1
+        return {"max_receipt_id": max_id, "count": count, "items": items}
+    except sqlite3.Error as exc:
+        return JSONResponse(status_code=500, content={"detail": f"快照读取失败：{exc}"})
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/reset")
+def admin_reset():
+    """清空回执台账（演示/自测专用，需 ALLOW_RESET=1）。"""
+    if not ALLOW_RESET:
+        return JSONResponse(status_code=403, content={"detail": "未启用重置：请设 ALLOW_RESET=1（仅演示/自测）"})
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM receipts")
+        conn.execute("COMMIT")
+    except sqlite3.Error as exc:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        return JSONResponse(status_code=500, content={"detail": f"重置失败：{exc}"})
+    finally:
+        conn.close()
+    return {"ok": True}
 
 
 @app.get("/")

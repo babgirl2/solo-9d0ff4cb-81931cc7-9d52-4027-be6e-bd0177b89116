@@ -8,6 +8,7 @@ services:
       - "8001:8001"
     environment:
       DB_PATH: /data/receiver.db
+      ALLOW_RESET: "1"   # 演示/自测专用：允许 POST /api/admin/reset 清空台账
     volumes:
       - receiver_data:/data
     restart: unless-stopped
@@ -21,6 +22,7 @@ services:
       DB_PATH: /data/sender.db
       RECEIVER_URL: http://receiver:8001
       HTTP_TIMEOUT: "3"
+      ALLOW_RESET: "1"   # 演示/自测专用：允许 POST /api/admin/reset 模拟数据卷损坏
     volumes:
       - sender_data:/data
     depends_on:
